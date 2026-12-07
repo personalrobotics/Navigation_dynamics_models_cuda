@@ -13,6 +13,17 @@ On the Allen Backside kinodynamic set, the successor call is about 3 times short
 
 The before run still waits on the bidirectional barrier. The after run does not. IGHA* never waits on that barrier, so the IGHA* rows are the model only. The BiIGHA* wall rate mixes the model with the barrier removal. The successor rows do not. Solved counts moved from 81/170 and 128/170 to 128/170 and 144/170. Part of that is the larger budget.
 
+The kinodynamic kernel stores the yaw sine and cosine. The validity kernel reads that pair. The comparison below uses 5000 expansions with preemption on. Both runs use the packed graph. The packed run computes sine and cosine again in the validity kernel. The stored run reads the pair from the rollout.
+
+| | Packed | Stored sin/cos | Faster |
+|---|---|---|---|
+| IGHA* successor | 33.1 µs | 30.6 µs | 1.08× |
+| BiIGHA* successor | 30.3 µs | 28.7 µs | 1.06× |
+| IGHA* wall rate | 10177 exp/s | 10606 exp/s | 1.04× |
+| BiIGHA* wall rate | 15645 exp/s | 16125 exp/s | 1.03× |
+
+Both runs solve 125 of 170 problems with IGHA* and 145 of 170 with BiIGHA*. BiIGHA* mean expansions moved from 3865 to 3812. The wall rate includes that change. The successor rows do not.
+
 Three models are here.
 
 - `kinematic` moves with a commanded speed and a curvature.
