@@ -16,6 +16,8 @@
 
 #define st_index 0
 #define th_index 1
+#define sy_index 0
+#define cy_index 1
 #define GRAVITY 9.81f
 
 // Unroll count comes from node_info.timesteps via -DIGHASTAR_TIMESTEPS
@@ -25,6 +27,7 @@
 #endif
 constexpr int kTimesteps = IGHASTAR_TIMESTEPS;
 constexpr int kNX = 4, kNC = 2; // match n_dims, n_cont in include/kinodynamic.h
+constexpr int kNOther = 2;     // sy, cy per step; not part of the planner state
 
 __device__ float nan_to_num(float x, float replace) {
   return (std::isnan(x) || std::isinf(x)) ? replace : x;
@@ -155,7 +158,7 @@ __global__ void
 check_validity_batch_kernel(TerrainMap map, float *d_intermediate_states,
                             int patch_length_px, int patch_width_px,
                             float car_l2, float car_w2, int NX, int timesteps,
-                            bool *d_valid) {
+                            bool *d_valid, float *d_other_intermediate_states) {
   int t = blockIdx.x;
   int k = blockIdx.y;
   int i = threadIdx.x;
@@ -170,10 +173,10 @@ check_validity_batch_kernel(TerrainMap map, float *d_intermediate_states,
 
   float x = d_intermediate_states[intermediate_index + x_index];
   float y = d_intermediate_states[intermediate_index + y_index];
-  float theta = d_intermediate_states[intermediate_index + yaw_index];
+  int other_intermediate_index = (k * timesteps + t) * kNOther;
 
-  float cy = cosf(theta);
-  float sy = sinf(theta);
+  float sy = d_other_intermediate_states[other_intermediate_index + sy_index];
+  float cy = d_other_intermediate_states[other_intermediate_index + cy_index];
   float offset_x = (i * map.voxel_xy) - car_l2;
   float offset_y = (j * map.voxel_xy) - car_w2;
 
@@ -197,7 +200,7 @@ __global__ void kinodynamic_kernel_unrolled(
     float *state, float *intermediate_states, float *controls, TerrainMap map,
     bool *valid, float *cost, float dt, int rollouts, float car_l2,
     float car_w2, float max_vel, float min_vel, float RI, float max_vert_acc,
-    float max_theta, float gear_switch_time) {
+    float max_theta, float gear_switch_time, float *other_intermediate_states) {
   int k = blockIdx.x * blockDim.x + threadIdx.x;
   if (k >= rollouts)
     return;
@@ -210,7 +213,8 @@ __global__ void kinodynamic_kernel_unrolled(
   float vz = 0.0f, vy = 0.0f;
   float wz = 0.0f;
 
-  float cy = cosf(yaw), sy = sinf(yaw);
+  float sy, cy;
+  sincosf(yaw, &sy, &cy); // compute sin and cos of yaw in one call
   float fl[3], fr[3], bl[3], br[3], z;
   get_footprint_z(fl, fr, bl, br, z, x, y, cy, sy, map, car_l2, car_w2);
   float last_roll = atan2f((fl[2] + bl[2]) - (fr[2] + br[2]), 4 * car_w2);
@@ -226,8 +230,6 @@ __global__ void kinodynamic_kernel_unrolled(
     float ax = controls[control_base + th_index];
     wz = curvature * vx;
 
-    cy = cosf(yaw);
-    sy = sinf(yaw);
     get_footprint_z(fl, fr, bl, br, z, x, y, cy, sy, map, car_l2, car_w2);
     roll = atan2f((fl[2] + bl[2]) - (fr[2] + br[2]), 4 * car_w2);
     pitch = atan2f((bl[2] + br[2]) - (fl[2] + fr[2]), 4 * car_l2);
@@ -246,8 +248,7 @@ __global__ void kinodynamic_kernel_unrolled(
     wz = curvature * vx;
 
     yaw = wrap_to_pi(yaw + wz * dt);
-    cy = cosf(yaw);
-    sy = sinf(yaw);
+    sincosf(yaw, &sy, &cy); // compute sin and cos of yaw in one call
 
     x += dt * (vx * (cp * cy) + vy * (sr * sp * cy - cr * sy) +
                vz * (cr * sp * cy + sr * sy));
@@ -264,6 +265,10 @@ __global__ void kinodynamic_kernel_unrolled(
     intermediate_states[intermediate_index + y_index] = y;
     intermediate_states[intermediate_index + yaw_index] = yaw;
     intermediate_states[intermediate_index + vx_index] = vx;
+    int other_intermediate_index = (k * kTimesteps + (t - 1)) * kNOther;
+    // somehow also save the sy,cy values into "other_intermediate_states"
+    other_intermediate_states[other_intermediate_index + sy_index] = sy;
+    other_intermediate_states[other_intermediate_index + cy_index] = cy;
   }
   valid[k] = ok;
   cost[k] = fabsf(kTimesteps * dt) + gear_switch_time * (vx * initial_vx < 0);
@@ -284,6 +289,7 @@ struct KinoLaunch {
   float *d_controls = nullptr;
   float *d_cost = nullptr;
   bool *d_valid = nullptr;
+  float *d_other = nullptr; // sy, cy per step; device only
   TerrainMap map;
   float dt = 0;
   int rollouts = 0;
@@ -322,6 +328,7 @@ static void dyn_params(cudaKernelNodeParams *p, KinoLaunch *a, void **kp) {
   kp[13] = &a->max_vert_acc;
   kp[14] = &a->max_theta;
   kp[15] = &a->gear_switch_time;
+  kp[16] = &a->d_other;
   *p = {};
   p->func = (void *)kinodynamic_kernel_unrolled;
   p->gridDim = dim3(a->blocks);
@@ -340,6 +347,7 @@ static void valid_params(cudaKernelNodeParams *p, KinoLaunch *a, void **kp) {
   kp[6] = &a->nx;
   kp[7] = &a->ts;
   kp[8] = &a->d_valid;
+  kp[9] = &a->d_other;
   *p = {};
   p->func = (void *)check_validity_batch_kernel;
   p->gridDim = dim3(kTimesteps, a->rollouts);
@@ -357,8 +365,8 @@ static bool graph_launch(const KinoLaunch &in, cudaStream_t stream) {
   if (it == g.graphs.end()) {
     FastLaunch<KinoLaunch>::Entry e;
     e.args = in;
-    void *dkp[16];
-    void *vkp[9];
+    void *dkp[17];
+    void *vkp[10];
     cudaKernelNodeParams dp, vp;
     cudaGraphNode_t h2d;
     dyn_params(&dp, &e.args, dkp);
@@ -395,8 +403,8 @@ static bool graph_launch(const KinoLaunch &in, cudaStream_t stream) {
     it = g.graphs.emplace(key, std::move(e)).first;
   } else if (!same_map(it->second.args.map, in.map)) {
     it->second.args.map = in.map;
-    void *dkp[16];
-    void *vkp[9];
+    void *dkp[17];
+    void *vkp[10];
     cudaKernelNodeParams dp, vp;
     dyn_params(&dp, &it->second.args, dkp);
     valid_params(&vp, &it->second.args, vkp);
@@ -449,7 +457,10 @@ void kinodynamic_launcher(
     return e && e[0] == '1' && e[1] == '\0';
   }();
   Buf buf;
-  if (!g.ensure_slot(stream, n_succ, timesteps, NX, &buf, zero_copy)) {
+  void *d_other = nullptr;
+  if (!g.ensure_slot(stream, n_succ, timesteps, NX, &buf, zero_copy,
+                     sizeof(float) * size_t(timesteps) * size_t(kNOther),
+                     &d_other)) {
     std::fill(valid, valid + n_succ, false);
     return;
   }
@@ -468,6 +479,7 @@ void kinodynamic_launcher(
   in.d_controls = d_controls;
   in.d_cost = reinterpret_cast<float *>(d + view.cost_off);
   in.d_valid = reinterpret_cast<bool *>(d + view.valid_off);
+  in.d_other = static_cast<float *>(d_other);
   in.map = map;
   in.dt = dt;
   in.rollouts = n_succ;
@@ -511,17 +523,29 @@ void check_validity_launcher(const TerrainMap &map, float *states,
   dim3 blocks(1, n_states);
   bool *d_result;
   float *d_validity_states;
+  float *d_other;
+  // This path has no dynamics pass, so fill sy, cy from the pose yaw.
+  float *h_other = static_cast<float *>(
+      std::malloc(sizeof(float) * size_t(n_states) * kNOther));
+  for (int i = 0; i < n_states; i++)
+    sincosf(states[i * NX + yaw_index], &h_other[i * kNOther + sy_index],
+            &h_other[i * kNOther + cy_index]);
   cudaMalloc(&d_result, n_states * sizeof(bool));
   cudaMalloc(&d_validity_states, NX * n_states * sizeof(float));
+  cudaMalloc(&d_other, sizeof(float) * size_t(n_states) * kNOther);
   cudaMemcpy(d_result, result, n_states * sizeof(bool), cudaMemcpyHostToDevice);
   cudaMemcpy(d_validity_states, states, n_states * NX * sizeof(float),
              cudaMemcpyHostToDevice);
+  cudaMemcpy(d_other, h_other, sizeof(float) * size_t(n_states) * kNOther,
+             cudaMemcpyHostToDevice);
+  std::free(h_other);
 
   check_validity_batch_kernel<<<blocks, threads>>>(
       map, d_validity_states, patch_length_px, patch_width_px, car_l2, car_w2,
-      NX, 1, d_result);
+      NX, 1, d_result, d_other);
 
   cudaMemcpy(result, d_result, n_states * sizeof(bool), cudaMemcpyDeviceToHost);
   cudaFree(d_result);
   cudaFree(d_validity_states);
+  cudaFree(d_other);
 }

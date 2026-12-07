@@ -12,6 +12,8 @@
 // One packed buffer per stream: [state | intermediates | cost | valid].
 // H2D is state only (the kernel overwrites valid and cost). D2H is the pack.
 // Host mirror is pinned (cudaMallocHost) so the graph can capture both copies.
+// extra_per > 0 adds a device-only buffer of that many bytes per rollout. It
+// lives as long as the pack and is not copied to the host.
 struct PackView {
   size_t state_bytes = 0, inter_off = 0, cost_off = 0, valid_off = 0, total = 0;
 };
@@ -48,6 +50,8 @@ template <class Launch> struct FastLaunch {
     bool mapped = false; // host alloc is also the device buffer
     void *d = nullptr;
     void *h = nullptr;
+    void *extra = nullptr; // device only; not part of the host pack
+    size_t extra_per = 0;  // bytes per rollout, 0 if unused
   };
 
   const char *name;
@@ -81,14 +85,22 @@ template <class Launch> struct FastLaunch {
   // Do not switch this to cudaMallocManaged. On Orin, 10k best_f was about 3x
   // slower than this pinned pack (IGHA* 11397 vs 3519 exp/s), a CPU write into
   // the pointer segfaults, and prefetch returned invalid device ordinal.
+  // extra_per is device-only bytes per rollout (0 for callers that do not need it).
+  // *extra receives the base pointer; it is stable until this slot grows.
   bool ensure_slot(cudaStream_t stream, int rollouts, int timesteps, int NX,
-                   Buf *out, bool mapped = false) {
+                   Buf *out, bool mapped = false, size_t extra_per = 0,
+                   void **extra = nullptr) {
     std::lock_guard<std::mutex> lock(mu);
     Slot &s = slots[stream];
-    if (!(s.d && s.cap >= rollouts && s.mapped == mapped)) {
+    if (!(s.d && s.cap >= rollouts && s.mapped == mapped &&
+          s.extra_per >= extra_per)) {
       int cap = std::max(rollouts, s.cap);
       drop_graphs_locked(s.d);
-      // Mapped slots have one allocation: d is an alias of h.
+      // Mapped slots have one allocation: d is an alias of h. extra is always
+      // its own cudaMalloc, including in mapped mode, so the host pack stays
+      // the planner-visible bytes.
+      if (s.extra)
+        cudaFree(s.extra);
       if (s.mapped) {
         if (s.h)
           cudaFreeHost(s.h);
@@ -98,8 +110,9 @@ template <class Launch> struct FastLaunch {
         if (s.h)
           cudaFreeHost(s.h);
       }
-      s.d = s.h = nullptr;
+      s.d = s.h = s.extra = nullptr;
       s.cap = 0;
+      s.extra_per = 0;
       s.mapped = false;
       size_t bytes = pack_view(cap, timesteps, NX).total;
       cudaError_t err = cudaSuccess;
@@ -110,21 +123,28 @@ template <class Launch> struct FastLaunch {
       } else if ((err = cudaMalloc(&s.d, bytes)) == cudaSuccess) {
         err = cudaMallocHost(&s.h, bytes);
       }
+      if (err == cudaSuccess && extra_per)
+        err = cudaMalloc(&s.extra, extra_per * size_t(cap));
       if (err != cudaSuccess) {
         std::fprintf(stderr, "[%s] pack alloc failed: %s\n", name,
                      cudaGetErrorString(err));
+        if (s.extra)
+          cudaFree(s.extra);
         if (!mapped && s.d)
           cudaFree(s.d);
         if (s.h)
           cudaFreeHost(s.h);
-        s.d = s.h = nullptr;
+        s.d = s.h = s.extra = nullptr;
         return false;
       }
       s.cap = cap;
+      s.extra_per = extra_per;
       s.mapped = mapped;
     }
     out->d = s.d;
     out->h = s.h;
+    if (extra)
+      *extra = s.extra;
     return true;
   }
 };
