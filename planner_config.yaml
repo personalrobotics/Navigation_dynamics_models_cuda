@@ -1,0 +1,39 @@
+# Kinodynamic Planner_config for the Allen Backside runs.
+# The numbers match hound_core SSoT nav.Planner_config.
+# Anchors from that file are written out here.
+Planner_config:
+  unstuck_expansions: 625
+  experiment_info_default:
+    resolution: 1.0
+    epsilon: [0.5, 0.5, 0.3925, 2.0]
+    backward_epsilon: [0.5, 0.5, 0.3925, 2.0]
+    LCR: [0.5, 0.5, 0.3925, 2.0]
+    tolerance: 0.125
+    max_level: 6
+    division_factor: 2
+    max_expansions: 625
+    hysteresis: 100
+    bidirectional: true
+    preemptive_expansion:
+      enabled: true
+      min_preemptive: 50
+      max_preemptive: 100
+    node_info:
+      node_type: "kinodynamic"
+      length: 0.90
+      width: 0.55
+      map_res: 0.05
+      dt: 0.05
+      timesteps: 5
+      step_size: 1.0
+      steering_list: [-22.5, -7.5, 0.0, 7.5, 22.5]
+      throttle_list: [-4.0, 0, 4.0]
+      del_theta: 90.0
+      del_vel: 1.0
+      RI: 1.0
+      max_vert_acc: 5.0
+      min_vel: 0.0
+      max_vel: 5.0
+      max_theta: 40.0
+      gear_switch_time: 5.0
+      hash_theta: false

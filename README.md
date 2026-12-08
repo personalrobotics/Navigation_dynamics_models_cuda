@@ -92,7 +92,7 @@ The problem files are not in this repository. Copy the `Allen_backside_0` direct
 
 Each npz file holds the map for that search. The arrays are `cost`, `elevation`, `resolution`, `map_center`, `start_state`, and `goal_state`. You do not need the bag.
 
-The playback script builds the tensor that `set_world` reads. Channel 0 is the cost, clipped to 0–255. A value of 255 is free. A value of 0 is an obstacle. Channel 1 is the elevation minus the center cell. The initial pose and the goal pose are `[x, y, yaw, speed]` in map coordinates. The car size, `dt`, and the action lists are not in the npz file. They come from `Planner_config` in the yaml.
+The playback script builds the tensor that `set_world` reads. Channel 0 is the cost, clipped to 0–255. A value of 255 is free. A value of 0 is an obstacle. Channel 1 is the elevation minus the center cell. The initial pose and the goal pose are `[x, y, yaw, speed]` in map coordinates. The car size, `dt`, and the action lists are not in the npz file. They are in `planner_config.yaml` in this repository.
 
 `run_bag_playback.py` calls `create_planner` in IGHAStar. That build compiles the model files in IGHAStar. It does not compile this repository. To measure these models, copy them onto the IGHAStar files before the run. For the kinodynamic tables, copy these three files:
 
@@ -102,9 +102,9 @@ The playback script builds the tensor that `set_world` reads. Channel 0 is the c
 
 If CUDA is not available, also copy `include/kinodynamic_cpu.h` and `src/kinodynamic_cpu.cpp` into those same IGHAStar directories. The next run compiles again when the file contents change.
 
-Put the `hound_nav` repository on `PYTHONPATH`. IGHAStar must sit in the same parent directory as `hound_nav`. Or set `HOUND_DEPS_ROOT` to the directory that contains `IGHAStar`. Pass a yaml that contains `nav.Planner_config` or a top-level `Planner_config`.
+Put the `hound_nav` repository on `PYTHONPATH`. IGHAStar must sit in the same parent directory as `hound_nav`. Or set `HOUND_DEPS_ROOT` to the directory that contains `IGHAStar`. Pass `planner_config.yaml` with `--config`.
 
-The commands below match the second table. The budget is 5000 expansions. Preemption is on. The yaml sets hysteresis to 100.
+The commands below match the second table. The budget is 5000 expansions. Preemption is on. `planner_config.yaml` sets hysteresis to 100.
 
 ```bash
 export MPLBACKEND=Agg
@@ -113,14 +113,14 @@ python3 -u /path/to/hound_nav/hound_nav/run_bag_playback.py \
   /path/to/Allen_backside_0 \
   --exp 5000 \
   --no-cv-viz \
-  --config /path/to/planner.yaml \
+  --config /path/to/simplified_nav_models/planner_config.yaml \
   --results-dir /path/to/Allen_backside_0/results_5000
 python3 /path/to/simplified_nav_models/summarize_exp_rate.py \
   /path/to/Allen_backside_0/results_5000 \
   --exp 5000
 ```
 
-`--no-igha` runs only BiIGHA*. `--no-bi` runs only IGHA*. For a run with preemption disabled, copy the yaml and set `preemptive_expansion.enabled` to `false`. Pass that copy with `--config`.
+`--no-igha` runs only BiIGHA*. `--no-bi` runs only IGHA*. For a run with preemption disabled, copy `planner_config.yaml` and set `preemptive_expansion.enabled` to `false`. Pass that copy with `--config`.
 
 `summarize_exp_rate.py` prints total expansions divided by total solve time. A solved search has a best cost below 1e4 at an index below the budget. The playback script also prints a mean of the per-problem rates. Do not use that mean. In that mean, a one-expansion search has the same weight as a long search.
 

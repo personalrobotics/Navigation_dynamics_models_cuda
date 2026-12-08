@@ -607,8 +607,7 @@ public:
     sampled_states.reserve(target_count);
 
     // Initialize random number generator
-    std::random_device rd;
-    std::mt19937 gen(rd());
+    std::mt19937 gen(1);
 
     // Use Gaussian distributions centered at 0 with standard deviation =
     // epsilon * epsilon_multiplier
